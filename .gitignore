@@ -1,0 +1,32 @@
+# 运行时配置与敏感凭据
+config.json
+*.local.json
+auths/
+data/
+logs/
+dist/
+
+# Android 构建缓存与签名密钥
+android/keystore/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/app/src/main/jniLibs/
+
+# 编译产物与临时文件
+qwenwork2api
+qwenwork2api.exe
+*.exe
+*.dll
+*.so
+*.dylib
+*.apk
+*.aab
+*.jks
+*.keystore
+*.test
+*.out
+*.tmp
+.DS_Store
+Thumbs.db

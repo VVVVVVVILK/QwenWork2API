@@ -1,0 +1,30 @@
+{
+  "listen": "0.0.0.0:8686",
+  "panel_auth": {
+    "password_hash": ""
+  },
+  "api_keys": [],
+  "auth_dir": "./auths",
+  "data_dir": "./data",
+  "log_level": "info",
+  "upstream": {
+    "cn_gateway": "",
+    "intl_gateway": ""
+  },
+  "retry": {
+    "max_retries": 3,
+    "base_backoff_ms": 500,
+    "max_backoff_ms": 8000,
+    "renew_lead_sec": 600,
+    "refresh_lead_sec": 300,
+    "balance_interval_min": 30,
+    "model_sync_interval_min": 15
+  },
+  "routing": {
+    "prefix_mode": "both",
+    "disabled_models": [],
+    "aliases": {},
+    "model_efforts": {},
+    "model_vision": {}
+  }
+}
