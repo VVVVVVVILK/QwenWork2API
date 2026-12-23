@@ -113,7 +113,7 @@ func ResponsesToOpenAIRequest(raw []byte) (outBody []byte, model string, stream 
 		}
 	}
 	if tc, ok := req["tool_choice"]; ok && tc != nil {
-		out["tool_choice"] = tc
+		out["tool_choice"] = convertResponsesToolChoice(tc)
 	}
 
 	encoded, err := json.Marshal(out)
@@ -121,6 +121,37 @@ func ResponsesToOpenAIRequest(raw []byte) (outBody []byte, model string, stream 
 		return nil, "", false, err
 	}
 	return encoded, model, stream, nil
+}
+
+func convertResponsesToolChoice(raw any) any {
+	switch tc := raw.(type) {
+	case string:
+		return tc
+	case map[string]any:
+		typ, _ := tc["type"].(string)
+		switch typ {
+		case "auto", "none", "required":
+			return typ
+		case "function":
+			if fn, ok := tc["function"].(map[string]any); ok && fn != nil {
+				return map[string]any{
+					"type":     "function",
+					"function": fn,
+				}
+			}
+			if name, ok := tc["name"].(string); ok && strings.TrimSpace(name) != "" {
+				return map[string]any{
+					"type":     "function",
+					"function": map[string]any{"name": strings.TrimSpace(name)},
+				}
+			}
+			return tc
+		default:
+			return tc
+		}
+	default:
+		return raw
+	}
 }
 
 func convertResponsesInputItems(items []any) []map[string]any {
@@ -135,6 +166,9 @@ func convertResponsesInputItems(items []any) []map[string]any {
 		}
 		typ, _ := item["type"].(string)
 		switch typ {
+		case "reasoning":
+			// Responses 多轮历史中的 reasoning 项不可落入 default 变成空 user 消息
+			continue
 		case "function_call":
 			callID, _ := item["call_id"].(string)
 			if callID == "" {
@@ -148,20 +182,27 @@ func convertResponsesInputItems(items []any) []map[string]any {
 			if args == "" {
 				args = "{}"
 			}
-			out = append(out, map[string]any{
-				"role":    "assistant",
-				"content": nil,
-				"tool_calls": []map[string]any{
-					{
-						"id":   callID,
-						"type": "function",
-						"function": map[string]any{
-							"name":      name,
-							"arguments": args,
-						},
-					},
+			tc := map[string]any{
+				"id":   callID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      name,
+					"arguments": args,
 				},
-			})
+			}
+			if len(out) > 0 && out[len(out)-1]["role"] == "assistant" {
+				if existing, okTC := out[len(out)-1]["tool_calls"].([]map[string]any); okTC {
+					out[len(out)-1]["tool_calls"] = append(existing, tc)
+				} else {
+					out[len(out)-1]["tool_calls"] = []map[string]any{tc}
+				}
+			} else {
+				out = append(out, map[string]any{
+					"role":       "assistant",
+					"content":    nil,
+					"tool_calls": []map[string]any{tc},
+				})
+			}
 		case "function_call_output":
 			callID, _ := item["call_id"].(string)
 			outputStr := ""

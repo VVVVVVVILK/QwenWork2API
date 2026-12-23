@@ -517,6 +517,13 @@ func (m *Manager) HTTPClientForProxyURL(proxyURL string, timeout time.Duration) 
 		client, _ = netx.NewHTTPClient("", timeout)
 	}
 	m.mu.Lock()
+	if existing, ok := m.clients[key]; ok {
+		m.mu.Unlock()
+		if tr, okTR := client.Transport.(*http.Transport); okTR {
+			tr.CloseIdleConnections()
+		}
+		return existing
+	}
 	m.clients[key] = client
 	m.mu.Unlock()
 	return client
@@ -604,6 +611,11 @@ func probeProxy(ctx context.Context, node ProxyNode, testURL string, timeout tim
 		res.Error = err.Error()
 		return res
 	}
+	site := protocol.SiteOf(protocol.SiteCN)
+	if strings.Contains(strings.ToLower(testURL), "qwenwork.ai") {
+		site = protocol.SiteOf(protocol.SiteIntl)
+	}
+	req.Header = protocol.BuildGatewayClientHeaders(site, "")
 	start := time.Now()
 	resp, err := client.Do(req)
 	res.LatencyMs = time.Since(start).Milliseconds()

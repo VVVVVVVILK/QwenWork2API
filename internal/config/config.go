@@ -16,7 +16,7 @@ import (
 	"qwenwork2api/internal/protocol"
 )
 
-const Version = "1.0.0"
+const Version = "1.1.1"
 
 // PanelAuthConfig 保存控制台登录密码哈希（与 API Key 完全分离）。
 type PanelAuthConfig struct {

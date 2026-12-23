@@ -41,7 +41,7 @@ func Render(info Info) string {
 	}
 	ver := strings.TrimSpace(info.Version)
 	if ver == "" {
-		ver = "v1.0.0"
+		ver = "v1.1.1"
 	} else if !strings.HasPrefix(strings.ToLower(ver), "v") {
 		ver = "v" + ver
 	}

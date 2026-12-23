@@ -278,3 +278,69 @@ func TestThreeProtocolEffortInjectionAndDisable(t *testing.T) {
 		t.Fatalf("gpt-6.1-sol minimal must downgrade to low, got: %s err=%v", string(outSolMin), err)
 	}
 }
+
+func TestResponsesMultiTurnReasoningMergedFunctionCallsAndFlatToolChoice(t *testing.T) {
+	rawReq := []byte(`{
+		"model": "qwen3.8-max",
+		"stream": false,
+		"input": [
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "查杭州和上海天气"}]},
+			{"id": "rs_1", "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": "需要同时查两个城市"}]},
+			{"type": "function_call", "call_id": "call_hz", "name": "weather", "arguments": "{\"city\":\"hz\"}"},
+			{"type": "function_call", "call_id": "call_sh", "name": "weather", "arguments": "{\"city\":\"sh\"}"},
+			{"type": "function_call_output", "call_id": "call_hz", "output": "sunny"},
+			{"type": "function_call_output", "call_id": "call_sh", "output": "cloudy"}
+		],
+		"tools": [{"type": "function", "name": "weather", "parameters": {"type": "object"}}],
+		"tool_choice": {"type": "function", "name": "weather"}
+	}`)
+
+	oaiRaw, _, _, err := ResponsesToOpenAIRequest(rawReq)
+	if err != nil {
+		t.Fatalf("ResponsesToOpenAIRequest failed: %v", err)
+	}
+
+	var parsed struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    any    `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+			ToolCalls  []struct {
+				ID       string `json:"id"`
+				Type     string `json:"type"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+		ToolChoice map[string]any `json:"tool_choice"`
+	}
+	if err := json.Unmarshal(oaiRaw, &parsed); err != nil {
+		t.Fatalf("unmarshal converted request: %v", err)
+	}
+
+	// 应为 4 条消息：user -> 合并后的 assistant(含2个 tool_calls) -> tool(hz) -> tool(sh)，无空 user 消息
+	if len(parsed.Messages) != 4 {
+		t.Fatalf("expected 4 messages (reasoning skipped, 2 function_calls merged), got %d: %s", len(parsed.Messages), string(oaiRaw))
+	}
+	if parsed.Messages[0].Role != "user" {
+		t.Fatalf("msg[0] expected user, got %+v", parsed.Messages[0])
+	}
+	if parsed.Messages[1].Role != "assistant" || len(parsed.Messages[1].ToolCalls) != 2 {
+		t.Fatalf("msg[1] expected single assistant with 2 merged tool_calls, got %+v", parsed.Messages[1])
+	}
+	if parsed.Messages[1].ToolCalls[0].ID != "call_hz" || parsed.Messages[1].ToolCalls[1].ID != "call_sh" {
+		t.Fatalf("unexpected merged tool_calls order: %+v", parsed.Messages[1].ToolCalls)
+	}
+	if parsed.Messages[2].Role != "tool" || parsed.Messages[2].ToolCallID != "call_hz" ||
+		parsed.Messages[3].Role != "tool" || parsed.Messages[3].ToolCallID != "call_sh" {
+		t.Fatalf("unexpected tool messages: %+v %+v", parsed.Messages[2], parsed.Messages[3])
+	}
+
+	// 平铺 tool_choice 应转为 Chat Completions 嵌套格式
+	fnObj, _ := parsed.ToolChoice["function"].(map[string]any)
+	if parsed.ToolChoice["type"] != "function" || fnObj == nil || fnObj["name"] != "weather" {
+		t.Fatalf("flat tool_choice not converted properly: %+v", parsed.ToolChoice)
+	}
+}

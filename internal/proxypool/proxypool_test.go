@@ -1,8 +1,14 @@
 package proxypool
 
 import (
+	"context"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestBulkImportMaskingAndAccountBinding(t *testing.T) {
@@ -47,5 +53,55 @@ func TestBulkImportMaskingAndAccountBinding(t *testing.T) {
 	resB64 := mgr.BulkImport(b64)
 	if resB64.Added != 1 {
 		t.Fatalf("expected 1 node from base64 clash yaml, got %+v", resB64)
+	}
+}
+
+func TestHTTPClientDoubleCheckedLockingAndProbeUserAgent(t *testing.T) {
+	mgr := NewManager(t.TempDir(), nil)
+
+	// 1. 并发首次获取同一 proxyURL+timeout 应返回完全相同的 *http.Client 实例
+	const workers = 16
+	clients := make([]*http.Client, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			clients[idx] = mgr.HTTPClientForProxyURL("", 15*time.Second)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 1; i < workers; i++ {
+		if clients[i] != clients[0] {
+			t.Fatalf("double-checked locking failed: worker %d got distinct *http.Client", i)
+		}
+	}
+
+	// 2. probeProxy 不得裸发 Go-http-client/1.1，应携带桌面端 UA
+	var gotUA string
+	var gotVersion string
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotVersion = r.Header.Get("X-QwenWork-Version")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	res := probeProxy(context.Background(), ProxyNode{
+		ID:   "px_test",
+		Name: "LocalHTTPProxy",
+		URL:  proxySrv.URL,
+	}, "http://gateway.qwenwork.cn/health", 5*time.Second)
+	if !res.Healthy {
+		t.Fatalf("expected probeProxy healthy, got %+v", res)
+	}
+	if gotUA == "" || strings.Contains(gotUA, "Go-http-client") || !strings.HasPrefix(gotUA, "qwenwork/") {
+		t.Fatalf("probeProxy sent invalid User-Agent: %q", gotUA)
+	}
+	if gotVersion == "" {
+		t.Fatalf("probeProxy missing X-QwenWork-Version header")
 	}
 }

@@ -39,7 +39,7 @@ var (
 	reBearer  = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
 	reJWT     = regexp.MustCompile(`\bey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b`)
 	reKeys    = regexp.MustCompile(`\b(sk|qw|pat|qwt)[_-][A-Za-z0-9_-]{8,}\b`)
-	reKVToken = regexp.MustCompile(`(?i)\b(access_token|refresh_token|personal_token|device_token|token)\s*([:=])\s*["']?[A-Za-z0-9._-]{8,}["']?`)
+	reKVToken = regexp.MustCompile(`(?i)(["']?)\b(access_token|refresh_token|personal_token|device_token|id_token|session_token|token)\b(["']?)\s*([:=])\s*(["']?)[A-Za-z0-9._/+=-]{8,}(["']?)`)
 	reSpace   = regexp.MustCompile(`\s+`)
 )
 
@@ -49,12 +49,49 @@ func RedactError(raw string) string {
 	s = reBearer.ReplaceAllString(s, "Bearer [redacted]")
 	s = reJWT.ReplaceAllString(s, "[redacted]")
 	s = reKeys.ReplaceAllString(s, "[redacted]")
-	s = reKVToken.ReplaceAllString(s, "$1$2[redacted]")
+	s = reKVToken.ReplaceAllString(s, "$1$2$3$4$5[redacted]$6")
 	runes := []rune(s)
 	if len(runes) > 300 {
 		return string(runes[:300]) + "…"
 	}
 	return s
+}
+
+func isExplicitQuotaCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "insufficient_quota",
+		"quota_exceeded",
+		"insufficient_credits",
+		"insufficient_balance",
+		"credit_exhausted",
+		"credits_exhausted",
+		"wallet_exhausted",
+		"wallet_insufficient",
+		"balance_insufficient",
+		"out_of_credits",
+		"billing_hard_limit_reached",
+		"payment_required":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasQuotaMessageHint(msg, lower string) bool {
+	return strings.Contains(lower, "quota") ||
+		strings.Contains(lower, "credit") ||
+		strings.Contains(lower, "insufficient_quota") ||
+		strings.Contains(lower, "insufficient balance") ||
+		strings.Contains(lower, "insufficient credit") ||
+		strings.Contains(lower, "insufficient fund") ||
+		strings.Contains(lower, "balance insufficient") ||
+		strings.Contains(lower, "wallet") ||
+		strings.Contains(msg, "积分不足") ||
+		strings.Contains(msg, "积分已耗尽") ||
+		strings.Contains(msg, "余额不足") ||
+		strings.Contains(msg, "额度不足") ||
+		strings.Contains(msg, "额度已耗尽") ||
+		strings.Contains(msg, "额度")
 }
 
 // ClassifyFailure 根据 HTTP 状态码与上游响应体构造脱敏后的 UpstreamError。
@@ -64,13 +101,26 @@ func ClassifyFailure(status int, rawBody string, retryAfterHeader string) *Upstr
 	}
 
 	msg := strings.TrimSpace(rawBody)
+	var errCode string
 	var parsed map[string]any
 	if json.Unmarshal([]byte(rawBody), &parsed) == nil {
+		if c, ok := parsed["code"].(string); ok && strings.TrimSpace(c) != "" {
+			errCode = strings.TrimSpace(c)
+		} else if c, ok := parsed["error_code"].(string); ok && strings.TrimSpace(c) != "" {
+			errCode = strings.TrimSpace(c)
+		}
 		if m, ok := parsed["message"].(string); ok && strings.TrimSpace(m) != "" {
 			msg = strings.TrimSpace(m)
 		} else if errObj, ok := parsed["error"].(map[string]any); ok {
 			if m, ok := errObj["message"].(string); ok && strings.TrimSpace(m) != "" {
 				msg = strings.TrimSpace(m)
+			}
+			if errCode == "" {
+				if c, ok := errObj["code"].(string); ok && strings.TrimSpace(c) != "" {
+					errCode = strings.TrimSpace(c)
+				} else if tp, ok := errObj["type"].(string); ok && strings.TrimSpace(tp) != "" {
+					errCode = strings.TrimSpace(tp)
+				}
 			}
 		}
 	}
@@ -84,7 +134,7 @@ func ClassifyFailure(status int, rawBody string, retryAfterHeader string) *Upstr
 	retryAfter := parseRetryAfter(retryAfterHeader)
 	lower := strings.ToLower(msg)
 
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+	if status == http.StatusUnauthorized {
 		return &UpstreamError{
 			StatusCode: http.StatusUnauthorized,
 			Kind:       ErrorKindAuth,
@@ -92,13 +142,9 @@ func ClassifyFailure(status int, rawBody string, retryAfterHeader string) *Upstr
 		}
 	}
 
-	if status == http.StatusPaymentRequired ||
-		strings.Contains(lower, "quota") ||
-		strings.Contains(lower, "credit") ||
-		strings.Contains(lower, "insufficient") ||
-		strings.Contains(msg, "积分不足") ||
-		strings.Contains(msg, "积分已耗尽") ||
-		strings.Contains(msg, "额度") {
+	// 仅在 402/403/429（匹配额度语义）或明确钱包/额度耗尽错误码时判定 ErrorKindQuota，
+	// 避免普通 400/500 参数报错（如 "insufficient max_tokens"）误将健康账号标为耗尽。
+	if status == http.StatusPaymentRequired || isExplicitQuotaCode(errCode) {
 		return &UpstreamError{
 			StatusCode: http.StatusTooManyRequests,
 			Kind:       ErrorKindQuota,
@@ -107,7 +153,31 @@ func ClassifyFailure(status int, rawBody string, retryAfterHeader string) *Upstr
 		}
 	}
 
+	if status == http.StatusForbidden {
+		if hasQuotaMessageHint(msg, lower) {
+			return &UpstreamError{
+				StatusCode: http.StatusTooManyRequests,
+				Kind:       ErrorKindQuota,
+				Message:    RedactError("上游账号积分/额度不足: " + msg),
+				RetryAfter: retryAfter,
+			}
+		}
+		return &UpstreamError{
+			StatusCode: http.StatusUnauthorized,
+			Kind:       ErrorKindAuth,
+			Message:    RedactError(fmt.Sprintf("鉴权失败或登录态失效（HTTP %d: %s）", status, msg)),
+		}
+	}
+
 	if status == http.StatusTooManyRequests {
+		if hasQuotaMessageHint(msg, lower) {
+			return &UpstreamError{
+				StatusCode: http.StatusTooManyRequests,
+				Kind:       ErrorKindQuota,
+				Message:    RedactError("上游账号积分/额度不足: " + msg),
+				RetryAfter: retryAfter,
+			}
+		}
 		return &UpstreamError{
 			StatusCode: http.StatusTooManyRequests,
 			Kind:       ErrorKindRateLimit,

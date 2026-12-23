@@ -396,3 +396,47 @@ func TestCorruptBalanceHistorySelfHealing(t *testing.T) {
 		t.Fatalf("expected 1 backup file for corrupt balance_history.json, got %v", matches)
 	}
 }
+
+func TestDeleteAccountCleansRefreshLocks(t *testing.T) {
+	pool := newTestPool(t)
+	acc, err := pool.SaveNewCredential(&Credential{
+		SiteID:       protocol.SiteCN,
+		UID:          "u_del_lock",
+		Name:         "DelLockUser",
+		AccessToken:  "at_del",
+		RefreshToken: "rt_del",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatalf("SaveNewCredential: %v", err)
+	}
+
+	// 触发创建账号级 refreshLock 与 session manager
+	_ = pool.lockForAccount(acc.ID)
+	_ = pool.SessionManagerForAccount(acc.ID, acc.SiteID)
+
+	pool.refreshLockMu.Lock()
+	_, hasLockBefore := pool.refreshLocks[acc.ID]
+	pool.refreshLockMu.Unlock()
+	if !hasLockBefore {
+		t.Fatalf("expected refreshLock entry to exist before DeleteAccount")
+	}
+
+	if err := pool.DeleteAccount(acc.ID); err != nil {
+		t.Fatalf("DeleteAccount: %v", err)
+	}
+
+	pool.refreshLockMu.Lock()
+	_, hasLockAfter := pool.refreshLocks[acc.ID]
+	pool.refreshLockMu.Unlock()
+	if hasLockAfter {
+		t.Fatalf("DeleteAccount leaked refreshLocks entry for %s", acc.ID)
+	}
+	pool.sessionMu.Lock()
+	_, hasSessAfter := pool.sessions[acc.ID]
+	pool.sessionMu.Unlock()
+	if hasSessAfter {
+		t.Fatalf("DeleteAccount leaked sessions entry for %s", acc.ID)
+	}
+}

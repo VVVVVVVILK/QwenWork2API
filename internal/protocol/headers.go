@@ -12,9 +12,10 @@ import (
 const (
 	DesktopClientRequestSource = "qwenwork_desktop"
 	AnthropicVersionHeader     = "2023-06-01"
+	MaasEngineUserAgent        = "ai-sdk/provider-utils/4.0.33 runtime/node.js/v22.14.0"
 )
 
-// ResolveDeviceType 返回 MaaS 归因头 x-mm-device-type 值（windows / macos / linux / unknown）。
+// ResolveDeviceType 返回设备系统类型标识（windows / macos / linux / unknown）。
 func ResolveDeviceType() string {
 	switch runtime.GOOS {
 	case "windows":
@@ -72,13 +73,19 @@ func BuildGatewayClientHeaders(site SitePreset, token string) http.Header {
 	return h
 }
 
-// BuildMaasRequestHeaders 构造 MaaS 模型端点请求头（携带 T2 Bearer、x-session-id 与 x-mm-* 归因头）。
+// BuildMaasRequestHeaders 构造 MaaS 模型端点请求头：
+// 携带 T2 Bearer、ai-sdk User-Agent 与可选的 x-session-id，并剥离所有 x-mm-* 头以匹配真实运行时指纹。
 func BuildMaasRequestHeaders(t2Token, sessionID, accept string, extra map[string]string) http.Header {
 	h := make(http.Header)
 	for k, v := range extra {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			h.Set(k, v)
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" || strings.TrimSpace(v) == "" {
+			continue
 		}
+		if strings.HasPrefix(strings.ToLower(trimmedKey), "x-mm-") {
+			continue
+		}
+		h.Set(trimmedKey, v)
 	}
 	if strings.TrimSpace(accept) == "" {
 		accept = "text/event-stream"
@@ -86,11 +93,10 @@ func BuildMaasRequestHeaders(t2Token, sessionID, accept string, extra map[string
 	h.Set("Authorization", "Bearer "+strings.TrimSpace(t2Token))
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", accept)
-	h.Set("x-session-id", strings.TrimSpace(sessionID))
-	h.Set("x-mm-client-request-id", NewUUID())
-	h.Set("x-mm-client-trace-id", HexID())
-	h.Set("x-mm-client-request-source", DesktopClientRequestSource)
-	h.Set("x-mm-device-type", ResolveDeviceType())
+	h.Set("User-Agent", MaasEngineUserAgent)
+	if sid := strings.TrimSpace(sessionID); sid != "" {
+		h.Set("x-session-id", sid)
+	}
 	return h
 }
 

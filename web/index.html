@@ -1062,7 +1062,7 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
       <span class="nav-indicator" id="navIndicator" aria-hidden="true"></span>
     </nav>
     <div class="nav-right">
-      <span class="nav-meta" id="verTag">v1.0.0</span>
+      <span class="nav-meta" id="verTag">v1.1.1</span>
       <button type="button" class="update-pill" id="updateHeaderBadge" onclick="openUpdateModal()" style="display:none">
         <span class="update-dot" aria-hidden="true"></span>
         <span id="updateHeaderText">发现新版</span>
@@ -1490,7 +1490,7 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
       <div class="form-grid" style="margin-bottom:4px">
         <div>
           <div class="card-sub">当前版本</div>
-          <div class="mono" style="font-size:15px;font-weight:600;color:var(--green)" id="updCurVer">v1.0.0</div>
+          <div class="mono" style="font-size:15px;font-weight:600;color:var(--green)" id="updCurVer">v1.1.1</div>
         </div>
         <div>
           <div class="card-sub">最新版本状态</div>
@@ -1815,9 +1815,9 @@ html.is-android-webview #toast{bottom:calc(76px + env(safe-area-inset-bottom));m
     </div>
     <div class="modal-body">
       <div class="update-ver-row">
-        <span class="badge badge-muted mono" id="updModalCur">v1.0.0</span>
+        <span class="badge badge-muted mono" id="updModalCur">v1.1.1</span>
         <span style="color:var(--gold);font-weight:600">→</span>
-        <span class="badge badge-gold mono" id="updModalLatest">v1.0.0</span>
+        <span class="badge badge-gold mono" id="updModalLatest">v1.1.1</span>
         <span class="card-sub mono" id="updModalPub" style="margin-left:auto"></span>
       </div>
       <div class="card-sub" style="margin-top:12px">更新日志</div>
@@ -2096,7 +2096,7 @@ function fmtWallets(w){
 async function loadOverview(toast = false){
   try {
     const d = await api('/api/admin/overview');
-    el('verTag').textContent = `v${d.version || '1.0.0'}`;
+    el('verTag').textContent = `v${d.version || '1.1.1'}`;
     const st = d.stats || {};
     const totalAcc = st.total_accounts || 0;
     animateKPI('statActive', st.active_accounts || 0, v => `${Math.round(v)} / ${totalAcc}`);
@@ -3444,7 +3444,7 @@ function renderUpdateUI(){
     if(btnView) btnView.style.display = 'none';
     return;
   }
-  const cur = info.current_version || 'v1.0.0';
+  const cur = info.current_version || 'v1.1.1';
   const latest = info.latest_version || cur;
   const repo = info.repo || 'VVVVVVVILK/QwenWork2API';
   const repoURL = info.repo_url || ('https://github.com/' + repo);
@@ -3506,7 +3506,7 @@ async function manualCheckUpdate(btn){
         openUpdateModal();
       } else {
         renderUpdateUI();
-        const cur = d.current_version || 'v1.0.0';
+        const cur = d.current_version || 'v1.1.1';
         showToast(d.throttled ? `刚刚已检查，当前为最新版本 ${cur}` : `当前已是最新版本 ${cur}`);
       }
     } catch {
@@ -3517,8 +3517,8 @@ async function manualCheckUpdate(btn){
 function openUpdateModal(){
   const info = cachedUpdateInfo;
   if(!info) return;
-  el('updModalCur').textContent = info.current_version || 'v1.0.0';
-  el('updModalLatest').textContent = info.latest_version || info.current_version || 'v1.0.0';
+  el('updModalCur').textContent = info.current_version || 'v1.1.1';
+  el('updModalLatest').textContent = info.latest_version || info.current_version || 'v1.1.1';
   el('updModalPub').textContent = info.published_at ? ('发布于 ' + new Date(info.published_at).toLocaleString()) : '';
   el('updModalNotes').textContent = info.release_notes || '本次发布暂无详细更新说明，可前往 GitHub Release 页面查看完整变更。';
   openModal('modalUpdate');

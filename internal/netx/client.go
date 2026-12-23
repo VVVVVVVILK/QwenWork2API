@@ -14,12 +14,18 @@ import (
 	"time"
 )
 
+const (
+	defaultSOCKS5HandshakeTimeout = 20 * time.Second
+	defaultResponseHeaderTimeout  = 90 * time.Second
+)
+
 // SOCKS5Dialer 使用纯 Go 标准库实现 RFC 1928 / RFC 1929 SOCKS5 代理拨号。
 type SOCKS5Dialer struct {
-	proxyAddr string
-	username  string
-	password  string
-	dialer    *net.Dialer
+	proxyAddr        string
+	username         string
+	password         string
+	dialer           *net.Dialer
+	handshakeTimeout time.Duration
 }
 
 // NewSOCKS5Dialer 根据 socks5:// 或 socks5h:// URL 构造支持上下文拨号的纯标准库拨号器。
@@ -47,6 +53,7 @@ func NewSOCKS5Dialer(u *url.URL) (*SOCKS5Dialer, error) {
 			Timeout:   20 * time.Second,
 			KeepAlive: 30 * time.Second,
 		},
+		handshakeTimeout: defaultSOCKS5HandshakeTimeout,
 	}, nil
 }
 
@@ -70,9 +77,15 @@ func (d *SOCKS5Dialer) DialContext(ctx context.Context, network, addr string) (n
 	if err != nil {
 		return nil, fmt.Errorf("连接 SOCKS5 代理失败: %w", err)
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+	hsTimeout := d.handshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = defaultSOCKS5HandshakeTimeout
 	}
+	hsDeadline := time.Now().Add(hsTimeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(hsDeadline) {
+		hsDeadline = deadline
+	}
+	_ = conn.SetDeadline(hsDeadline)
 	if err := d.handshake(conn, host, uint16(port)); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -206,6 +219,7 @@ func NewTransport(proxyURL string) (*http.Transport, error) {
 		MaxIdleConnsPerHost:   20,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 

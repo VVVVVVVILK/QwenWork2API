@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,5 +179,66 @@ func TestCorruptTokenUsageSelfHealing(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(dir, "token_usage.json.corrupt-*.bak"))
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 corrupt backup file, got %v", matches)
+	}
+}
+
+func TestSSESnifferLineCapAndConcurrentReadCloseRace(t *testing.T) {
+	// 1. 即使超长无换行行包含 "usage" 字样，缓冲也必须严格封顶且不破坏后续正常行解析
+	sn := NewSSESniffer(protocol.ProtocolOpenAIChat)
+	sn.Feed([]byte(`data: {"usage":{"prompt_tokens":1},"pad":"`))
+	chunk := []byte(strings.Repeat("A", 128*1024))
+	for i := 0; i < 16; i++ { // 2MB > 1MB cap
+		sn.Feed(chunk)
+		if len(sn.buf) > maxSnifferLineBytes {
+			t.Fatalf("SSESniffer line buffer exceeded cap: %d > %d", len(sn.buf), maxSnifferLineBytes)
+		}
+	}
+	if !sn.discardLine || len(sn.buf) != 0 {
+		t.Fatalf("expected sniffer in discardLine mode with empty buf, got discard=%v len=%d", sn.discardLine, len(sn.buf))
+	}
+	// 换行后恢复解析下一条合法 usage 行
+	sn.Feed([]byte("\ndata: {\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":33,\"total_tokens\":110}}\n"))
+	snap := sn.Finish()
+	if !snap.HasUsage || snap.InputTokens != 77 || snap.OutputTokens != 33 || snap.TotalTokens != 110 {
+		t.Fatalf("failed to recover usage parsing after oversized line: %+v", snap)
+	}
+
+	// 2. 并发 Read() 与 Close() 无 data race 且 onFinish 精确触发一次
+	pr, pw := io.Pipe()
+	var finishCalls atomic.Int32
+	rc := WrapReadCloser(pr, protocol.ProtocolOpenAIChat, func(_ UsageSnapshot, _ bool) {
+		finishCalls.Add(1)
+	})
+
+	go func() {
+		defer func() { _ = pw.Close() }()
+		line := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n")
+		for i := 0; i < 200; i++ {
+			if _, err := pw.Write(line); err != nil {
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 32)
+		for {
+			if _, err := rc.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(2 * time.Millisecond)
+		_ = rc.Close()
+	}()
+	wg.Wait()
+
+	if finishCalls.Load() != 1 {
+		t.Fatalf("expected onFinish called exactly once, got %d", finishCalls.Load())
 	}
 }

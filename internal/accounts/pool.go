@@ -15,6 +15,7 @@ import (
 
 	"qwenwork2api/internal/config"
 	"qwenwork2api/internal/logging"
+	"qwenwork2api/internal/netx"
 	"qwenwork2api/internal/protocol"
 	"qwenwork2api/internal/proxypool"
 )
@@ -214,6 +215,9 @@ func (p *Pool) ControlClientFor(accountID string, siteID protocol.SiteID, timeou
 	if p.proxies != nil {
 		return p.proxies.HTTPClientForAccountSite(accountID, siteID, timeout)
 	}
+	if cli, err := netx.NewHTTPClient("", timeout); err == nil {
+		return cli
+	}
 	return &http.Client{Timeout: timeout}
 }
 
@@ -258,8 +262,6 @@ func (p *Pool) SyncFromDisk() error {
 
 	seen := make(map[string]bool)
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	for _, e := range entries {
 		if e.IsDir() || !IsSupportedAuthFileName(e.Name()) {
 			continue
@@ -338,12 +340,32 @@ func (p *Pool) SyncFromDisk() error {
 		}
 	}
 
+	var removedIDs []string
 	for id := range p.items {
 		if !seen[id] {
 			delete(p.items, id)
+			removedIDs = append(removedIDs, id)
 		}
 	}
 	p.rebuildOrderLocked()
+	p.mu.Unlock()
+
+	if len(removedIDs) > 0 {
+		p.sessionMu.Lock()
+		for _, id := range removedIDs {
+			if m, okM := p.sessions[id]; okM {
+				m.Clear()
+				delete(p.sessions, id)
+			}
+		}
+		p.sessionMu.Unlock()
+
+		p.refreshLockMu.Lock()
+		for _, id := range removedIDs {
+			delete(p.refreshLocks, id)
+		}
+		p.refreshLockMu.Unlock()
+	}
 	return nil
 }
 
@@ -583,6 +605,18 @@ func (p *Pool) DeleteAccount(id string) error {
 		delete(p.sessions, id)
 	}
 	p.sessionMu.Unlock()
+
+	p.refreshLockMu.Lock()
+	delete(p.refreshLocks, id)
+	p.refreshLockMu.Unlock()
+
+	p.stickyMu.Lock()
+	for k, v := range p.stickyMap {
+		if v.AccountID == id {
+			delete(p.stickyMap, k)
+		}
+	}
+	p.stickyMu.Unlock()
 
 	if filePath != "" {
 		_ = os.Remove(filePath)

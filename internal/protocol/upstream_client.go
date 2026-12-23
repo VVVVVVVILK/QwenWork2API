@@ -28,7 +28,7 @@ func EndpointPathForProtocol(p APIProtocol) string {
 
 // SendUpstreamRequest 使用会话令牌管理器向上游原生协议端点发起请求：
 // - 自动签发或续签会话级短效令牌与上游端点地址
-// - 注入 x-session-id、x-mm-* 归因头与协议特定头（如 anthropic-version）
+// - 注入 ai-sdk User-Agent、可选 x-session-id 与协议特定头（如 anthropic-version）；严禁向 MaaS 添加 x-mm-* 归因头
 // - 遇到 HTTP 401 时按凭据指纹精确失效旧会话令牌并自动重试一次
 func SendUpstreamRequest(
 	ctx context.Context,

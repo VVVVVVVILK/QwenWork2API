@@ -9,7 +9,7 @@
 > **⚠️ Important Compliance Notice**: This project is strictly intended for personal learning and technical research. Commercial distribution, API resale, paid deployment services, public or paid shared pools, or any use violating upstream platform Terms of Service or applicable laws is strictly prohibited. By downloading, building, or using this project, you agree to the [Disclaimer](#disclaimer) below.
 
 - **Author**: `VILK`
-- **Version**: `v1.0.0`
+- **Version**: `v1.1.1`
 - **License**: [MIT License](LICENSE)
 - **Tech Stack**: Go 1.24+ Standard Library only (zero third-party runtime dependencies, `CGO_ENABLED=0`, Web console embedded via `go:embed`)
 

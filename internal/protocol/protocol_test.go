@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,19 +68,35 @@ func TestDesktopAndMaasHeaders(t *testing.T) {
 	if hdr.Get("X-QwenWork-Channel") != "stable" || hdr.Get("X-QwenWork-App-Mode") != "general" {
 		t.Fatalf("unexpected channel/mode headers: %+v", hdr)
 	}
+	if hdr.Get("User-Agent") != "qwenwork/2.5.1" {
+		t.Fatalf("unexpected desktop gateway User-Agent: %s", hdr.Get("User-Agent"))
+	}
 	if hdr.Get("Authorization") != "Bearer tok_abc" {
 		t.Fatalf("unexpected Authorization header: %s", hdr.Get("Authorization"))
 	}
 
 	maas := BuildMaasRequestHeaders("t2_secret", "sess-uuid-1", "text/event-stream", map[string]string{
-		"anthropic-version": AnthropicVersionHeader,
-		"x-api-key":         "t2_secret",
+		"anthropic-version":          AnthropicVersionHeader,
+		"x-api-key":                  "t2_secret",
+		"x-mm-client-request-source": "qwenwork_desktop",
+		"x-mm-device-type":           "windows",
+		"x-mm-client-request-id":     "should-strip-1",
+		"X-MM-Client-Trace-Id":       "should-strip-2",
+		"X-Mm-Custom":                "should-strip-3",
 	})
-	if maas.Get("x-mm-client-request-source") != "qwenwork_desktop" {
-		t.Fatalf("missing x-mm-client-request-source")
+	for _, forbidden := range []string{
+		"x-mm-client-request-source",
+		"x-mm-device-type",
+		"x-mm-client-request-id",
+		"x-mm-client-trace-id",
+		"x-mm-custom",
+	} {
+		if v := maas.Get(forbidden); v != "" {
+			t.Fatalf("forbidden MaaS header %s must be stripped, got %q", forbidden, v)
+		}
 	}
-	if maas.Get("x-mm-client-request-id") == "" || maas.Get("x-mm-client-trace-id") == "" {
-		t.Fatalf("missing x-mm trace/request id")
+	if ua := maas.Get("User-Agent"); !strings.HasPrefix(ua, "ai-sdk/provider-utils/") {
+		t.Fatalf("expected MaaS User-Agent starting with ai-sdk/provider-utils/, got %q", ua)
 	}
 	if maas.Get("x-session-id") != "sess-uuid-1" {
 		t.Fatalf("missing x-session-id")
@@ -89,6 +106,14 @@ func TestDesktopAndMaasHeaders(t *testing.T) {
 	}
 	if maas.Get("x-api-key") != "t2_secret" || maas.Get("Authorization") != "Bearer t2_secret" {
 		t.Fatalf("missing dual auth headers for anthropic maas")
+	}
+
+	maasNoSess := BuildMaasRequestHeaders("t2_secret", "   ", "", nil)
+	if _, exists := maasNoSess[http.CanonicalHeaderKey("x-session-id")]; exists {
+		t.Fatalf("x-session-id must be omitted when sessionID is empty, got %+v", maasNoSess)
+	}
+	if maasNoSess.Get("Accept") != "text/event-stream" || maasNoSess.Get("Content-Type") != "application/json" {
+		t.Fatalf("unexpected default Accept/Content-Type: %+v", maasNoSess)
 	}
 }
 
@@ -464,5 +489,294 @@ func TestDisableThinkingGuardAndSanitizeEffort(t *testing.T) {
 		if got := m.SanitizeEffort("none"); got != "none" {
 			t.Fatalf("expected %s SanitizeEffort(none)=none, got %q", allowed, got)
 		}
+	}
+}
+
+func TestSessionTokenExchangeHeadersAndSecondsNormalization(t *testing.T) {
+	var exchangeUA string
+	var exchangeSessionID string
+	var hadXMM bool
+	var exchangeCalls atomic.Int32
+	var maasURL string
+
+	curTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case DesktopSessionsPath:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sid, _ := body["session_id"].(string)
+			ttlMs := int64(20 * 60 * 1000)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "t2_initial",
+				"base_url":      maasURL + "/v1",
+				"session_id":    sid,
+				"expires_at_ms": curTime.UnixMilli() + ttlMs,
+				"ttl_ms":        ttlMs,
+			})
+		case AccessTokenExchangePath:
+			exchangeCalls.Add(1)
+			exchangeUA = r.Header.Get("User-Agent")
+			exchangeSessionID = r.Header.Get("x-session-id")
+			for k := range r.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-mm-") {
+					hadXMM = true
+				}
+			}
+			// 返回秒级 expires_at（< 1e12）且不带 ttl_ms，验证归一化与 TTLMs 更新
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "t2_exchanged_sec",
+				"expires_at":   curTime.Add(10 * time.Minute).Unix(),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+	maasURL = ts.URL
+
+	mgr := NewSessionTokenManager(SiteCN)
+	mgr.SetNowFunc(func() time.Time { return curTime })
+	host := HostTokenInfo{
+		Token:            "t1_tok",
+		GatewayOrigin:    ts.URL,
+		IdentityScopeKey: DeriveIdentityScopeKey(ts.URL, "c", "u1", ""),
+	}
+
+	c1, err := mgr.Acquire(context.Background(), ts.Client(), host, "sess-sec", "")
+	if err != nil {
+		t.Fatalf("initial Acquire: %v", err)
+	}
+
+	// 超过 ttl/2，触发 exchange
+	curTime = curTime.Add(11 * time.Minute)
+	c2, err := mgr.Acquire(context.Background(), ts.Client(), host, "sess-sec", "")
+	if err != nil {
+		t.Fatalf("exchange Acquire: %v", err)
+	}
+	if exchangeUA != MaasEngineUserAgent || strings.Contains(exchangeUA, "Go-http-client") {
+		t.Fatalf("exchange User-Agent mismatch: got %q, want %q", exchangeUA, MaasEngineUserAgent)
+	}
+	if exchangeSessionID != c1.SessionID {
+		t.Fatalf("exchange missing x-session-id: got %q, want %q", exchangeSessionID, c1.SessionID)
+	}
+	if hadXMM {
+		t.Fatalf("exchange must not send any x-mm-* headers")
+	}
+	wantExpMs := curTime.Add(10 * time.Minute).Unix() * 1000
+	if c2.ExpiresAtMs != wantExpMs {
+		t.Fatalf("seconds expires_at not normalized to ms: got %d, want %d", c2.ExpiresAtMs, wantExpMs)
+	}
+	if c2.TTLMs != 10*60*1000 {
+		t.Fatalf("TTLMs not updated from normalized expires_at: got %d, want %d", c2.TTLMs, 10*60*1000)
+	}
+
+	// 再次 Acquire 应直接命中缓存，不会触发重签死循环
+	curTime = curTime.Add(1 * time.Minute)
+	c3, err := mgr.Acquire(context.Background(), ts.Client(), host, "sess-sec", "")
+	if err != nil || c3.AccessToken != "t2_exchanged_sec" || exchangeCalls.Load() != 1 {
+		t.Fatalf("expected cache hit after seconds normalization, got c3=%+v calls=%d err=%v", c3, exchangeCalls.Load(), err)
+	}
+}
+
+func TestSessionTokenConcurrentInvalidationNoStaleWriteback(t *testing.T) {
+	var mintCalls atomic.Int32
+	var maasURL string
+	exchangeStarted := make(chan struct{})
+	releaseExchange := make(chan struct{})
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case DesktopSessionsPath:
+			n := mintCalls.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sid, _ := body["session_id"].(string)
+			ttlMs := int64(20 * 60 * 1000)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "t2_mint_" + string(rune('0'+n)),
+				"base_url":      maasURL + "/v1",
+				"session_id":    sid,
+				"expires_at_ms": getNow().UnixMilli() + ttlMs,
+				"ttl_ms":        ttlMs,
+			})
+		case AccessTokenExchangePath:
+			close(exchangeStarted)
+			<-releaseExchange
+			// 模拟上游 503 unavailable（若无 invalidated 防护会把旧 t2_mint_1 回写缓存覆盖 t2_mint_2）
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+	maasURL = ts.URL
+
+	mgr := NewSessionTokenManager(SiteCN)
+	mgr.SetNowFunc(getNow)
+	host := HostTokenInfo{
+		Token:            "t1_tok",
+		GatewayOrigin:    ts.URL,
+		IdentityScopeKey: DeriveIdentityScopeKey(ts.URL, "c", "u1", ""),
+	}
+
+	c1, err := mgr.Acquire(context.Background(), ts.Client(), host, "race-sess", "")
+	if err != nil || c1.AccessToken != "t2_mint_1" {
+		t.Fatalf("initial Acquire: c1=%+v err=%v", c1, err)
+	}
+
+	// 推进时钟触发后台 exchange
+	nowMu.Lock()
+	now = now.Add(11 * time.Minute)
+	nowMu.Unlock()
+
+	exchDone := make(chan struct{})
+	go func() {
+		defer close(exchDone)
+		_, _ = mgr.Acquire(context.Background(), ts.Client(), host, "race-sess", "")
+	}()
+
+	<-exchangeStarted
+
+	// 飞行中 exchange 期间发生 401 精确失效 -> 立即重新 mint 出 t2_mint_2
+	c2, err := mgr.Acquire(context.Background(), ts.Client(), host, "race-sess", c1.CredentialID)
+	if err != nil || c2.AccessToken != "t2_mint_2" {
+		t.Fatalf("expected fresh mint t2_mint_2 during inflight exchange, got c2=%+v err=%v", c2, err)
+	}
+
+	// 放行迟到的旧 exchange 完成，确认不会覆盖缓存中的 t2_mint_2
+	close(releaseExchange)
+	<-exchDone
+
+	c3, err := mgr.Acquire(context.Background(), ts.Client(), host, "race-sess", "")
+	if err != nil || c3.AccessToken != "t2_mint_2" {
+		t.Fatalf("stale inflight exchange overwrote cache! got c3=%+v err=%v", c3, err)
+	}
+}
+
+func TestSessionTokenSingleflightCallerCancelDoesNotKillWaiters(t *testing.T) {
+	mintStarted := make(chan struct{})
+	releaseMint := make(chan struct{})
+	var mintCalls atomic.Int32
+	var maasURL string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != DesktopSessionsPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if mintCalls.Add(1) == 1 {
+			close(mintStarted)
+			<-releaseMint
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sid, _ := body["session_id"].(string)
+		ttlMs := int64(20 * 60 * 1000)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "t2_shared_ok",
+			"base_url":      maasURL + "/v1",
+			"session_id":    sid,
+			"expires_at_ms": time.Now().UnixMilli() + ttlMs,
+			"ttl_ms":        ttlMs,
+		})
+	}))
+	defer ts.Close()
+	maasURL = ts.URL
+
+	mgr := NewSessionTokenManager(SiteCN)
+	host := HostTokenInfo{
+		Token:            "t1_tok",
+		GatewayOrigin:    ts.URL,
+		IdentityScopeKey: DeriveIdentityScopeKey(ts.URL, "c", "u1", ""),
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errChA := make(chan error, 1)
+	go func() {
+		_, err := mgr.Acquire(ctxA, ts.Client(), host, "sf-sess", "")
+		errChA <- err
+	}()
+
+	<-mintStarted
+
+	// 并发等待方 B 加入同一个 singleflight
+	type resB struct {
+		cred *MaasSessionCredential
+		err  error
+	}
+	resChB := make(chan resB, 1)
+	go func() {
+		cred, err := mgr.Acquire(context.Background(), ts.Client(), host, "sf-sess", "")
+		resChB <- resB{cred: cred, err: err}
+	}()
+
+	// 给 B 一点时间进入 inflight 等待后，取消首个调用方 A
+	time.Sleep(30 * time.Millisecond)
+	cancelA()
+
+	if errA := <-errChA; errA == nil {
+		t.Fatalf("expected caller A to observe cancellation error")
+	}
+
+	close(releaseMint)
+	gotB := <-resChB
+	if gotB.err != nil || gotB.cred == nil || gotB.cred.AccessToken != "t2_shared_ok" {
+		t.Fatalf("caller B should survive caller A cancellation, got cred=%+v err=%v", gotB.cred, gotB.err)
+	}
+	if mintCalls.Load() != 1 {
+		t.Fatalf("expected singleflight to execute only 1 mint, got %d", mintCalls.Load())
+	}
+}
+
+func TestClassifyFailureQuotaScopeAndRedactJSONTokens(t *testing.T) {
+	// 1. 普通 400 / 500 参数报错不得误判为 ErrorKindQuota
+	u400 := ClassifyFailure(http.StatusBadRequest, `{"error":{"message":"insufficient max_tokens for thinking budget"}}`, "")
+	if u400.Kind != ErrorKindClient {
+		t.Fatalf("400 insufficient max_tokens must be ErrorKindClient, got %s", u400.Kind)
+	}
+	u500 := ClassifyFailure(http.StatusInternalServerError, `{"message":"insufficient backend resources"}`, "")
+	if u500.Kind != ErrorKindUpstream {
+		t.Fatalf("500 insufficient resources must be ErrorKindUpstream, got %s", u500.Kind)
+	}
+
+	// 2. 402 / 403 / 429 与明确钱包耗尽错误码正确归类为 ErrorKindQuota
+	if u402 := ClassifyFailure(http.StatusPaymentRequired, `{"message":"payment required"}`, ""); u402.Kind != ErrorKindQuota {
+		t.Fatalf("402 must be ErrorKindQuota, got %s", u402.Kind)
+	}
+	if u403Quota := ClassifyFailure(http.StatusForbidden, `{"message":"账号积分不足，请充值"}`, ""); u403Quota.Kind != ErrorKindQuota {
+		t.Fatalf("403 quota message must be ErrorKindQuota, got %s", u403Quota.Kind)
+	}
+	if u403Auth := ClassifyFailure(http.StatusForbidden, `{"message":"insufficient scope for endpoint"}`, ""); u403Auth.Kind != ErrorKindAuth {
+		t.Fatalf("403 permission error must stay ErrorKindAuth, got %s", u403Auth.Kind)
+	}
+	if u429Quota := ClassifyFailure(http.StatusTooManyRequests, `{"message":"quota exceeded for workspace"}`, ""); u429Quota.Kind != ErrorKindQuota {
+		t.Fatalf("429 quota message must be ErrorKindQuota, got %s", u429Quota.Kind)
+	}
+	if u429RL := ClassifyFailure(http.StatusTooManyRequests, `{"message":"rate limit exceeded"}`, "12"); u429RL.Kind != ErrorKindRateLimit || u429RL.RetryAfter != 12*time.Second {
+		t.Fatalf("429 rate limit mismatch: %+v", u429RL)
+	}
+	if uExplicit := ClassifyFailure(http.StatusBadRequest, `{"error":{"code":"wallet_exhausted","message":"wallet empty"}}`, ""); uExplicit.Kind != ErrorKindQuota {
+		t.Fatalf("explicit wallet_exhausted code must be ErrorKindQuota, got %s", uExplicit.Kind)
+	}
+
+	// 3. RedactError 支持 JSON 双引号键名中的非 JWT 令牌脱敏
+	rawJSON := `upstream error: {"access_token":"opaque_t2_secret_987654321","refresh_token": "opaque_rt_abcdef123456","token":"plain_nonjwt_token_001"}`
+	red := RedactError(rawJSON)
+	for _, secret := range []string{"opaque_t2_secret_987654321", "opaque_rt_abcdef123456", "plain_nonjwt_token_001"} {
+		if strings.Contains(red, secret) {
+			t.Fatalf("JSON non-JWT secret %q leaked in RedactError: %s", secret, red)
+		}
+	}
+	if !strings.Contains(red, `"access_token":"[redacted]"`) {
+		t.Fatalf("expected redacted JSON access_token, got: %s", red)
 	}
 }

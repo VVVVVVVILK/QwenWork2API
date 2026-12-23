@@ -54,6 +54,14 @@ func normalizeMaasBaseURL(raw string) string {
 	return strings.TrimSuffix(s, "/v1")
 }
 
+// normalizeEpochMs 将秒级或毫秒级 Unix 时间戳统一归一化为毫秒（< 1e12 视为秒）。
+func normalizeEpochMs(v int64) int64 {
+	if v > 0 && v < 1_000_000_000_000 {
+		return v * 1000
+	}
+	return v
+}
+
 // MaasSessionCredential 表示由 T1 签发的单个会话级短效 T2 MaaS 凭据。
 type MaasSessionCredential struct {
 	CredentialID string
@@ -72,9 +80,11 @@ type HostTokenInfo struct {
 }
 
 type inflightCall struct {
-	done chan struct{}
-	cred *MaasSessionCredential
-	err  error
+	done        chan struct{}
+	cred        *MaasSessionCredential
+	err         error
+	baseCredID  string
+	invalidated bool
 }
 
 // SessionTokenManager caches per-session upstream credentials, proactively
@@ -124,6 +134,9 @@ func (b *SessionTokenManager) Acquire(
 	sessionID string,
 	rejectedCredentialID string,
 ) (*MaasSessionCredential, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if client == nil {
 		client = &http.Client{Timeout: b.timeout}
 	}
@@ -134,8 +147,11 @@ func (b *SessionTokenManager) Acquire(
 	}
 
 	b.mu.Lock()
-	// 身份作用域变化时清理旧缓存
+	// 身份作用域变化时清理旧缓存并标记所有飞行中刷新失效，防止旧作用域结果回写
 	if b.scopeKey != host.IdentityScopeKey {
+		for _, c := range b.inflight {
+			c.invalidated = true
+		}
 		b.creds = make(map[string]*MaasSessionCredential)
 		b.inflight = make(map[string]*inflightCall)
 		b.retryWait = make(map[string]time.Time)
@@ -146,6 +162,10 @@ func (b *SessionTokenManager) Acquire(
 		if cur, ok := b.creds[scope]; ok && cur.CredentialID == rejectedCredentialID {
 			delete(b.creds, scope)
 			delete(b.retryWait, scope)
+		}
+		if call, ok := b.inflight[scope]; ok && call.baseCredID == rejectedCredentialID {
+			call.invalidated = true
+			delete(b.inflight, scope)
 		}
 	}
 
@@ -169,34 +189,64 @@ func (b *SessionTokenManager) Acquire(
 		}
 	}
 
-	existing := b.creds[scope]
+	var existing *MaasSessionCredential
+	var baseCredID string
+	if cur := b.creds[scope]; cur != nil {
+		cp := *cur
+		existing = &cp
+		baseCredID = cur.CredentialID
+	}
 	identityAtStart := host.IdentityScopeKey
-	call := &inflightCall{done: make(chan struct{})}
+	call := &inflightCall{
+		done:       make(chan struct{}),
+		baseCredID: baseCredID,
+	}
 	b.inflight[scope] = call
+	sfTimeout := b.timeout * 2
+	if sfTimeout <= 0 {
+		sfTimeout = 30 * time.Second
+	}
 	b.mu.Unlock()
 
-	cred, err := b.resolveFresh(ctx, client, scope, uuid, existing, host)
+	// singleflight 刷新使用独立超时上下文，避免首个调用方取消连坐其他并发等待请求
+	go func() {
+		sfCtx, sfCancel := context.WithTimeout(context.Background(), sfTimeout)
+		defer sfCancel()
 
-	b.mu.Lock()
-	if err == nil && b.scopeKey == identityAtStart {
-		b.creds[scope] = cred
-	}
-	if b.inflight[scope] == call {
-		delete(b.inflight, scope)
-	}
-	call.cred = cred
-	call.err = err
-	close(call.done)
-	b.mu.Unlock()
+		cred, setRetryWait, err := b.resolveFresh(sfCtx, client, uuid, existing, host)
 
-	if err != nil {
-		return nil, err
+		b.mu.Lock()
+		stale := call.invalidated || b.scopeKey != identityAtStart
+		if err == nil && !stale {
+			b.creds[scope] = cred
+			if setRetryWait {
+				b.retryWait[scope] = b.nowFunc().Add(rotationRetryDelayDur)
+			} else {
+				delete(b.retryWait, scope)
+			}
+		}
+		if b.inflight[scope] == call {
+			delete(b.inflight, scope)
+		}
+		call.cred = cred
+		call.err = err
+		close(call.done)
+		b.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		cp := *call.cred
+		return &cp, nil
 	}
-	cp := *cred
-	return &cp, nil
 }
 
-// Invalidate 按凭据指纹精确失效会话缓存（credentialID 为空时无条件失效）。
+// Invalidate 按凭据指纹精确失效会话缓存（credentialID 为空时无条件失效），并标记匹配飞行中刷新禁止回写。
 func (b *SessionTokenManager) Invalidate(sessionID, credentialID string) {
 	scope := NormalizeDesktopSessionUUID(sessionID)
 	if scope == "" {
@@ -204,21 +254,27 @@ func (b *SessionTokenManager) Invalidate(sessionID, credentialID string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	cur, ok := b.creds[scope]
-	if !ok {
-		return
+	if cur, ok := b.creds[scope]; ok {
+		if credentialID == "" || cur.CredentialID == credentialID {
+			delete(b.creds, scope)
+			delete(b.retryWait, scope)
+		}
 	}
-	if credentialID != "" && cur.CredentialID != credentialID {
-		return
+	if call, ok := b.inflight[scope]; ok {
+		if credentialID == "" || call.baseCredID == credentialID {
+			call.invalidated = true
+			delete(b.inflight, scope)
+		}
 	}
-	delete(b.creds, scope)
-	delete(b.retryWait, scope)
 }
 
-// Clear 清空该账号全部 T2 缓存。
+// Clear 清空该账号全部 T2 缓存并阻止飞行中刷新回写。
 func (b *SessionTokenManager) Clear() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	for _, c := range b.inflight {
+		c.invalidated = true
+	}
 	b.creds = make(map[string]*MaasSessionCredential)
 	b.inflight = make(map[string]*inflightCall)
 	b.retryWait = make(map[string]time.Time)
@@ -249,30 +305,21 @@ func (b *SessionTokenManager) isUsableLocked(c *MaasSessionCredential, scope str
 func (b *SessionTokenManager) resolveFresh(
 	ctx context.Context,
 	client *http.Client,
-	scope, sessionUUID string,
+	sessionUUID string,
 	existing *MaasSessionCredential,
 	host HostTokenInfo,
-) (*MaasSessionCredential, error) {
+) (*MaasSessionCredential, bool, error) {
 	if existing != nil && !b.isExpired(existing) && existing.TTLMs > 0 {
 		status, exchanged := b.exchange(ctx, client, existing)
 		switch status {
 		case "success":
-			b.mu.Lock()
-			delete(b.retryWait, scope)
-			b.mu.Unlock()
-			return exchanged, nil
+			return exchanged, false, nil
 		case "unavailable":
-			b.mu.Lock()
-			b.retryWait[scope] = b.nowFunc().Add(rotationRetryDelayDur)
-			b.mu.Unlock()
-			return existing, nil
-		default:
-			b.mu.Lock()
-			delete(b.retryWait, scope)
-			b.mu.Unlock()
+			return existing, true, nil
 		}
 	}
-	return b.mint(ctx, client, host.GatewayOrigin, host.Token, sessionUUID)
+	cred, err := b.mint(ctx, client, host.GatewayOrigin, host.Token, sessionUUID)
+	return cred, false, err
 }
 
 func (b *SessionTokenManager) mint(
@@ -328,16 +375,23 @@ func (b *SessionTokenManager) mint(
 	if sessionUUID != "" && !strings.EqualFold(sessionUUID, sessID) {
 		return nil, &UpstreamError{StatusCode: http.StatusBadGateway, Kind: ErrorKindUpstream, Message: "MaaS 签发返回的 session_id 与请求不一致"}
 	}
-	expMs, _ := floatField(data, "expires_at_ms")
-	ttlMs, _ := floatField(data, "ttl_ms")
+	expRaw, _ := floatField(data, "expires_at_ms", "expires_at")
+	ttlRaw, _ := floatField(data, "ttl_ms")
+	expMs := normalizeEpochMs(int64(expRaw))
+	ttlMs := int64(ttlRaw)
+	if ttlMs <= 0 && expMs > 0 {
+		if derived := expMs - b.nowMs(); derived > 0 {
+			ttlMs = derived
+		}
+	}
 
 	return &MaasSessionCredential{
 		CredentialID: fingerprintToken(accessToken),
 		AccessToken:  accessToken,
 		BaseURL:      normalizeMaasBaseURL(baseURL),
 		SessionID:    sessID,
-		ExpiresAtMs:  int64(expMs),
-		TTLMs:        int64(ttlMs),
+		ExpiresAtMs:  expMs,
+		TTLMs:        ttlMs,
 	}, nil
 }
 
@@ -353,9 +407,7 @@ func (b *SessionTokenManager) exchange(
 	if err != nil {
 		return "unavailable", nil
 	}
-	req.Header.Set("Authorization", "Bearer "+cur.AccessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	req.Header = BuildMaasRequestHeaders(cur.AccessToken, cur.SessionID, "application/json", nil)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -375,13 +427,19 @@ func (b *SessionTokenManager) exchange(
 	}
 	data := unwrapDataMap(parsed)
 	token := firstStr(data, "access_token")
-	expMs, _ := floatField(data, "expires_at_ms", "expires_at")
-	if token == "" || expMs <= 0 {
+	expRaw, _ := floatField(data, "expires_at_ms", "expires_at")
+	if token == "" || expRaw <= 0 {
 		return "unavailable", nil
 	}
+	expMs := normalizeEpochMs(int64(expRaw))
 	next := *cur
 	next.CredentialID = fingerprintToken(token)
 	next.AccessToken = token
-	next.ExpiresAtMs = int64(expMs)
+	next.ExpiresAtMs = expMs
+	if ttlRaw, okTTL := floatField(data, "ttl_ms"); okTTL && ttlRaw > 0 {
+		next.TTLMs = int64(ttlRaw)
+	} else if derived := expMs - b.nowMs(); derived > 0 {
+		next.TTLMs = derived
+	}
 	return "success", &next
 }

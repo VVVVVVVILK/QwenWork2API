@@ -19,10 +19,13 @@ type UsageSnapshot struct {
 	HasUsage     bool
 }
 
+const maxSnifferLineBytes = 1 * 1024 * 1024 // 单行硬上限 1MB，防止超长无换行行无限增长内存
+
 // SSESniffer 对上游 SSE 字节流进行零阻塞、轻量级实时 usage 嗅探（支持 OpenAI Chat / Anthropic / Responses 三协议）。
 type SSESniffer struct {
-	proto protocol.APIProtocol
-	buf   []byte
+	proto       protocol.APIProtocol
+	buf         []byte
+	discardLine bool
 
 	// 汇总状态（适配 Anthropic message_start + message_delta 分段上报）
 	inTok       int64
@@ -45,29 +48,61 @@ func (s *SSESniffer) Feed(p []byte) {
 		return
 	}
 	s.sawBytes = true
-	s.buf = append(s.buf, p...)
 
-	for {
-		idx := bytes.IndexByte(s.buf, '\n')
-		if idx < 0 {
-			// 防止超长单行无限增长（单条 SSE data 超过 4MB 时截断丢弃非 usage 行）
-			if len(s.buf) > 4*1024*1024 && !bytes.Contains(s.buf, []byte(`"usage"`)) {
-				s.buf = s.buf[:0]
+	for len(p) > 0 {
+		if s.discardLine {
+			idx := bytes.IndexByte(p, '\n')
+			if idx < 0 {
+				return
 			}
-			break
+			p = p[idx+1:]
+			s.discardLine = false
+			continue
 		}
-		line := bytes.TrimRight(s.buf[:idx], "\r")
-		s.buf = s.buf[idx+1:]
-		s.processLine(line)
+
+		idx := bytes.IndexByte(p, '\n')
+		if idx >= 0 {
+			segment := p[:idx]
+			p = p[idx+1:]
+			if len(s.buf)+len(segment) > maxSnifferLineBytes {
+				s.resetBuf()
+				continue
+			}
+			if len(s.buf) == 0 {
+				s.processLine(bytes.TrimRight(segment, "\r"))
+			} else {
+				s.buf = append(s.buf, segment...)
+				s.processLine(bytes.TrimRight(s.buf, "\r"))
+				s.resetBuf()
+			}
+			continue
+		}
+
+		if len(s.buf)+len(p) > maxSnifferLineBytes {
+			s.resetBuf()
+			s.discardLine = true
+			return
+		}
+		s.buf = append(s.buf, p...)
+		return
+	}
+}
+
+func (s *SSESniffer) resetBuf() {
+	if cap(s.buf) > 64*1024 {
+		s.buf = nil
+	} else {
+		s.buf = s.buf[:0]
 	}
 }
 
 // Finish 刷新尾部缓冲并返回提取到的用量快照。
 func (s *SSESniffer) Finish() UsageSnapshot {
-	if len(s.buf) > 0 {
+	if !s.discardLine && len(s.buf) > 0 {
 		s.processLine(bytes.TrimRight(s.buf, "\r"))
-		s.buf = s.buf[:0]
 	}
+	s.discardLine = false
+	s.buf = nil
 	return s.Snapshot()
 }
 
@@ -249,7 +284,9 @@ func (s *SSESniffer) applyResponsesUsageMap(u map[string]any) {
 // SniffReadCloser 包装上游响应流，在正常读取/透传过程中同步嗅探 Usage，并在流结束（EOF 或 Close）时触发一次回调。
 type SniffReadCloser struct {
 	src      io.ReadCloser
+	mu       sync.Mutex
 	sniffer  *SSESniffer
+	closed   bool
 	onFinish func(snap UsageSnapshot, sawBytes bool)
 	once     sync.Once
 }
@@ -269,7 +306,11 @@ func WrapReadCloser(src io.ReadCloser, proto protocol.APIProtocol, onFinish func
 func (r *SniffReadCloser) Read(p []byte) (int, error) {
 	n, err := r.src.Read(p)
 	if n > 0 {
-		r.sniffer.Feed(p[:n])
+		r.mu.Lock()
+		if !r.closed {
+			r.sniffer.Feed(p[:n])
+		}
+		r.mu.Unlock()
 	}
 	if err == io.EOF {
 		r.finalize()
@@ -278,14 +319,19 @@ func (r *SniffReadCloser) Read(p []byte) (int, error) {
 }
 
 func (r *SniffReadCloser) Close() error {
+	closeErr := r.src.Close()
 	r.finalize()
-	return r.src.Close()
+	return closeErr
 }
 
 func (r *SniffReadCloser) finalize() {
 	r.once.Do(func() {
+		r.mu.Lock()
+		r.closed = true
 		snap := r.sniffer.Finish()
-		r.onFinish(snap, r.sniffer.SawBytes())
+		sawBytes := r.sniffer.SawBytes()
+		r.mu.Unlock()
+		r.onFinish(snap, sawBytes)
 	})
 }
 
